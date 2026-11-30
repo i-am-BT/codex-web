@@ -16164,3 +16164,43 @@ body .box > .composerMicBtn[data-speech-state="insecure"],
 body .box > .composerMicBtn[data-speech-state="error"] {
   color: var(--text-subtle);
 }
+
+body .sideExitActions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: stretch;
+}
+
+body .sideExitActions .logout,
+body .sideExitActions .restartService {
+  width: 100%;
+  min-width: 0;
+}
+
+body .restartService {
+  display: inline-flex;
+  min-height: 38px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 680;
+  transition: border-color 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease);
+}
+
+body .restartService:hover {
+  border-color: rgba(255, 196, 110, 0.42);
+  background: rgba(255, 196, 110, 0.08);
+  color: #ffd98a;
+}
+
+body .restartService:disabled {
+  cursor: progress;
+  opacity: 0.65;
+}

@@ -154,6 +154,7 @@ const MESSAGE_MEDIA_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 loadEnv(CODEX_ENV_FILE, false);
 
 const APP_NAME = String(process.env.APP_NAME || 'Codex Web').trim().slice(0, 48) || 'Codex Web';
+const CODEX_WEB_INSTANCE_ID = randomBytes(12).toString('hex');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 0);
 const PORT_MIN = Number(process.env.PORT_MIN || 30000);
@@ -464,7 +465,7 @@ app.use((error, _req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, port: server.address()?.port || null });
+  res.json({ ok: true, port: server.address()?.port || null, instanceId: CODEX_WEB_INSTANCE_ID });
 });
 
 app.get('/api/homepage/stats', requireHomepageToken, async (req, res) => {
@@ -581,6 +582,114 @@ app.post('/api/logout', requireAuth, (req, res) => {
   saveSessions();
   res.setHeader('Set-Cookie', sessionCookie('', 0));
   res.json({ ok: true });
+});
+
+const CODEX_WEB_SERVICE_UNIT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$/;
+let codexWebRestartScheduled = false;
+
+function readCodexWebCgroup() {
+  try {
+    return readFileSync('/proc/self/cgroup', 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function detectCodexWebServiceName(env = process.env, cgroup = readCodexWebCgroup()) {
+  const configured = String(env.CODEX_WEB_SERVICE_NAME || '').trim();
+  if (configured) return CODEX_WEB_SERVICE_UNIT_PATTERN.test(configured) ? configured : '';
+  const match = String(cgroup || '').match(/\/system\.slice\/([^/\n]+\.service)(?:\/|\r?\n|$)/);
+  if (!match) return '';
+  const name = match[1].trim();
+  return CODEX_WEB_SERVICE_UNIT_PATTERN.test(name) ? name : '';
+}
+
+function codexWebRestartPlan(env = process.env, { cgroup = readCodexWebCgroup(), fileExists = existsSync } = {}) {
+  const serviceName = detectCodexWebServiceName(env, cgroup);
+  if (!serviceName) {
+    return { statusCode: 503, error: '当前运行方式不支持自动重启，请在终端重启 Codex Web 服务' };
+  }
+  const launcher = String(env.CODEX_WEB_RESTART_LAUNCHER || '/usr/bin/systemd-run').trim();
+  const systemctl = String(env.CODEX_WEB_SYSTEMCTL_PATH || '/usr/bin/systemctl').trim();
+  if (!launcher || !fileExists(launcher)) {
+    return { statusCode: 503, error: `找不到重启启动器：${launcher || '(空)'}` };
+  }
+  if (!systemctl || !fileExists(systemctl)) {
+    return { statusCode: 503, error: `找不到 systemctl：${systemctl || '(空)'}` };
+  }
+  const configuredDelay = Number(env.CODEX_WEB_RESTART_DELAY_SECONDS);
+  const delaySeconds = Number.isFinite(configuredDelay) && configuredDelay >= 1
+    ? Math.min(Math.floor(configuredDelay), 60)
+    : 3;
+  const unit = `codex-web-restart-${Date.now()}-${process.pid}`.slice(0, 200);
+  return {
+    launcher,
+    serviceName,
+    delayMs: delaySeconds * 1000,
+    args: [
+      '--quiet',
+      '--collect',
+      `--on-active=${delaySeconds}s`,
+      `--unit=${unit}`,
+      systemctl,
+      'restart',
+      serviceName,
+    ],
+  };
+}
+
+function launchCodexWebRestart(plan, { timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(plan.launcher, plan.args, { detached: true, stdio: 'ignore', env: process.env });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!error) {
+        try { child.unref(); } catch {}
+        resolve();
+        return;
+      }
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(new Error('安排重启任务超时'));
+    }, timeoutMs);
+    timer.unref?.();
+    child.once('error', finish);
+    child.once('exit', (code, signal) => {
+      if (code === 0) finish();
+      else finish(new Error(`安排重启任务失败（退出码 ${code ?? signal ?? '未知'}）`));
+    });
+  });
+}
+
+app.post('/api/restart', requireAuth, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (codexWebRestartScheduled) {
+    return res.status(409).json({ error: '服务重启已安排，请稍候' });
+  }
+  const plan = codexWebRestartPlan();
+  if (plan.error) {
+    return res.status(plan.statusCode || 503).json({ error: plan.error });
+  }
+  codexWebRestartScheduled = true;
+  try {
+    await launchCodexWebRestart(plan);
+  } catch (error) {
+    codexWebRestartScheduled = false;
+    return res.status(503).json({ error: `无法安排服务重启：${error.message}` });
+  }
+  res.setHeader('Retry-After', String(Math.ceil(plan.delayMs / 1000) + 2));
+  res.status(202).json({ ok: true, restarting: true, restartAfterMs: plan.delayMs });
 });
 
 app.post('/api/password', requireAuth, (req, res) => {
@@ -12177,7 +12286,7 @@ body[data-theme="light"]{background:linear-gradient(135deg,#f8fbff,#edf2f7)}body
 body[data-chat-bg="default"] .chat{background:transparent}body[data-chat-bg="plain"] .chat{background:var(--bg)}body[data-chat-bg="paper"] .chat{background:#f4ecd8;color:#1f2937}body[data-chat-bg="paper"] .chat .empty,body[data-chat-bg="paper"] .chat .meta{color:#725f43}body[data-chat-bg="grid"] .chat{background-color:var(--bg);background-image:linear-gradient(rgba(106,168,255,.11) 1px,transparent 1px),linear-gradient(90deg,rgba(106,168,255,.11) 1px,transparent 1px);background-size:28px 28px}body[data-chat-bg="custom"] .chat{background-color:var(--bg);background-image:var(--custom-chat-bg);background-size:cover;background-position:center;background-repeat:no-repeat}body[data-theme="light"][data-chat-bg="grid"] .chat{background-image:linear-gradient(rgba(37,99,235,.12) 1px,transparent 1px),linear-gradient(90deg,rgba(37,99,235,.12) 1px,transparent 1px)}body[data-theme="light"][data-chat-bg="paper"] .chat{background:#f7efd9}
 @media(min-width:821px){.app{display:block;height:100vh;overflow:hidden}.side{position:fixed;left:0;top:0;bottom:0;width:292px;height:100vh;z-index:10}.main{margin-left:292px;height:100vh}}
 </style>
-<link rel="stylesheet" href="/ui.css?v=subquota-key-order-20260830a">
+<link rel="stylesheet" href="/ui.css?v=service-restart-20261130a">
   <link rel="stylesheet" href="/image-prompt.css?v=top-context-padding-20260801b">
 <script>
 (()=>{try{
@@ -20845,7 +20954,20 @@ function enhanceInterface(){
   setIconLabel(providerForm?.querySelector('.miniPrimary'),'check','保存并设为默认');
   setIconLabel(deleteBackground,'trash-2','删除背景',false);
   deleteBackground?.setAttribute('title','删除背景');
-  setIconLabel(document.getElementById('logout'),'log-out','退出登录');
+  let logoutButton=document.getElementById('logout');
+  if(logoutButton&&!document.getElementById('restartService')){
+    const exitActions=document.createElement('div');
+    exitActions.className='sideExitActions';
+    logoutButton.parentNode.insertBefore(exitActions,logoutButton);
+    const restartButton=document.createElement('button');
+    restartButton.id='restartService';
+    restartButton.type='button';
+    restartButton.className='restartService';
+    exitActions.appendChild(restartButton);
+    exitActions.appendChild(logoutButton);
+  }
+  setIconLabel(logoutButton,'log-out','退出登录');
+  setIconLabel(document.getElementById('restartService'),'rotate-cw','重启服务');
   menuBtn?.setAttribute('aria-controls','sidePanel');
   enhanceSidebarResize();
   enhanceSideChatResize();
@@ -20895,6 +21017,45 @@ enhanceInterface();
 restoreSidebarState();
 applyAppearance();
 loginForm?.addEventListener('submit', async (e)=>{e.preventDefault();loginError.textContent='';const res=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('password').value})});if(res.ok){login.classList.add('hidden');app.classList.remove('hidden');await boot(true)}else{loginError.textContent=(await res.json()).error||'登录失败'}});
+async function waitForCodexWebRestart(previousInstance,restartAfterMs){
+  const deadline=Date.now()+180000;
+  await new Promise((resolve)=>setTimeout(resolve,Math.max(1000,Number(restartAfterMs)||3000)+1000));
+  while(Date.now()<deadline){
+    try{
+      const response=await fetch('/api/health',{cache:'no-store'});
+      if(response.ok){
+        const data=await response.json().catch(()=>({}));
+        if(!previousInstance||data.instanceId!==previousInstance)return true;
+      }
+    }catch{}
+    await new Promise((resolve)=>setTimeout(resolve,1000));
+  }
+  return false;
+}
+async function restartCodexWebService(){
+  const button=document.getElementById('restartService');
+  if(!button||button.disabled)return;
+  if(!confirm('重启 Codex Web 服务？正在运行的任务会被中断，服务恢复后页面会自动刷新。'))return;
+  let previousInstance='';
+  try{
+    const health=await fetch('/api/health',{cache:'no-store'});
+    if(health.ok)previousInstance=String((await health.json()).instanceId||'');
+  }catch{}
+  button.disabled=true;
+  setIconLabel(button,'rotate-cw','正在重启');
+  try{
+    const response=await fetch('/api/restart',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(data.error||('重启请求失败 ('+response.status+')'));
+    if(await waitForCodexWebRestart(previousInstance,data.restartAfterMs))location.reload();
+    else throw new Error('服务重启超时，请稍后刷新页面检查');
+  }catch(error){
+    button.disabled=false;
+    setIconLabel(button,'rotate-cw','重启服务');
+    alert(error?.message||'重启失败');
+  }
+}
+document.getElementById('restartService')?.addEventListener('click',restartCodexWebService);
 document.getElementById('logout')?.addEventListener('click', async()=>{await fetch('/api/logout',{method:'POST'});location.reload()});
 document.getElementById('newChat')?.addEventListener('click', openNewTaskModePicker);
 newTaskModeClose?.addEventListener('click',()=>closeNewTaskModePicker());

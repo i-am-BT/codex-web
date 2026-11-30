@@ -6782,7 +6782,10 @@ updated_at = 1784422800000
     assert.equal(page.includes('\0'), false, 'rendered HTML must not contain NUL bytes');
     assert.match(page, /src="\/vendor\/marked\.js"/);
     assert.match(page, /src="\/vendor\/purify\.js"/);
-    assert.match(page, /href="\/ui\.css\?v=subquota-key-order-20260830a"/);
+    assert.match(page, /href="\/ui\.css\?v=service-restart-20261130a"/);
+    assert.match(page, /restartButton\.id='restartService'/);
+    assert.match(page, /\/api\/restart/);
+    assert.match(page, /data\.instanceId!==previousInstance/);
     assert.match(page, /href="\/image-prompt\.css\?v=top-context-padding-20260801b"/);
     assert.match(page, /src="\/image-prompt\.js\?v=image-prompt-main-20260803a"/);
     assert.match(page, /\['dream-skin','Dream Skin'\]/);
