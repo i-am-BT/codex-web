@@ -6358,6 +6358,15 @@ function handleAppServerNotification(event) {
     broadcastNativeRuntime({ type: 'goal', threadId, goal: null });
   } else if (method === 'thread/settings/updated' && threadId) {
     nativeSessions.applyThreadSettings?.(params, threadId);
+  } else if (method === 'item/reasoning/summaryTextDelta' && threadId) {
+    broadcastNativeRuntime({
+      type: 'reasoning-delta',
+      role: 'reasoning',
+      threadId,
+      turnId: String(params.turnId || ''),
+      itemId: String(params.itemId || ''),
+      delta: String(params.delta || ''),
+    });
   } else if (method === 'item/agentMessage/delta' && threadId) {
     broadcastNativeRuntime({
       type: 'delta',
@@ -12450,6 +12459,9 @@ let nativeOptimisticSteering = new Map();
 let responseAnnotationsByTurn = new Map();
 let nativeLiveItems = new Map();
 let nativeRuntimeStreamTurnIds = new Set();
+let nativeReasoningDeltas = new Map();
+let nativeReasoningFlushTimer = null;
+let nativeReasoningSequence = 0;
 let nativeRenderedMessageKeys = new Set();
 let nativeLiveScrollTimer = null;
 let nativeLiveFollowBottom = true;
@@ -25087,9 +25099,13 @@ function connectSessionEvents(){
     if(nativeRuntimeNeedsHistoryRefresh(runtime.type))scheduleHistoryRefreshFromSession();
     if(runtime.type==='turn')maybePlayTaskCompleteSound(runtime);
     if(runtime.threadId!==currentConversationId||currentConversationSource!=='codex')return;
-    if(isCompletedNativeRuntimeTurn(runtime.turnId)&&['delta','item-completed','connection-error','turn'].includes(runtime.type))return;
-    if(webRunActive&&activeNativeTurnId&&runtime.turnId&&String(runtime.turnId)!==String(activeNativeTurnId)&&['delta','item-completed','connection-error','turn'].includes(runtime.type))return;
-    if(runtime.type==='delta'){
+    if(isCompletedNativeRuntimeTurn(runtime.turnId)&&['reasoning-delta','delta','item-completed','connection-error','turn'].includes(runtime.type))return;
+    if(webRunActive&&activeNativeTurnId&&runtime.turnId&&String(runtime.turnId)!==String(activeNativeTurnId)&&['reasoning-delta','delta','item-completed','connection-error','turn'].includes(runtime.type))return;
+    if(runtime.type==='reasoning-delta'){
+      updateNativeReasoningDelta(runtime);
+    }else if(runtime.type==='delta'){
+      clearNativeReasoningDeltas();
+      clearTurnReasoningStatus();
       updateNativeLiveDelta(runtime);
     }else if(runtime.type==='item-completed'){
       finishNativeLiveItem(runtime.itemId,runtime.turnId);
@@ -25141,6 +25157,8 @@ function connectSessionEvents(){
       webRunActive=runtime.status==='running';
       currentNativeRunStatus=String(runtime.status||'');
       if(!webRunActive){
+        clearNativeReasoningDeltas();
+        clearTurnReasoningStatus();
         if(cancelPending)clearNativeCancelPending(currentConversationId,runtimeTurnId);
         freezeTurnProcessElapsed(runtime.updatedAt,runtimeTurnId);
         if(['error','interrupted'].includes(runtime.status))clearLiveTurnProgress();
@@ -28079,6 +28097,7 @@ function formatMessageTime(value){
 }
 function resetTurnProcessCollection(){
   clearTurnProcessHeader();
+  clearNativeReasoningDeltas();
   turnProcessElements=[];
   turnProcessCollectionTurnId='';
   currentActivityCluster=null;
@@ -30100,6 +30119,58 @@ function upsertNativeSnapshotLiveMessage(message,conversation,{renderImmediately
   return live;
 }
 function nativeRuntimeLiveKey(itemId,turnId){return 'runtime:'+String(turnId||activeNativeTurnId||'')+':'+String(itemId||'')}
+function clearNativeReasoningDeltas(){
+  if(nativeReasoningFlushTimer!==null)clearTimeout(nativeReasoningFlushTimer);
+  nativeReasoningFlushTimer=null;
+  nativeReasoningDeltas.clear();
+  nativeReasoningSequence=0;
+}
+function nativeReasoningPreview(text){
+  const clean=String(text||'').replace(/\s+/g,' ').trim();
+  return clean.length>160?'...'+clean.slice(-157):clean;
+}
+function latestNativeReasoningDelta(){
+  let latest=null;
+  for(const value of nativeReasoningDeltas.values()){
+    if(!latest||value.sequence>latest.sequence)latest=value;
+  }
+  return latest;
+}
+function flushNativeReasoningDeltas(){
+  nativeReasoningFlushTimer=null;
+  const latest=latestNativeReasoningDelta();
+  if(!latest||latest.threadId!==String(currentConversationId||'')||currentConversationSource!=='codex')return null;
+  if(activeNativeTurnId&&latest.turnId&&latest.turnId!==String(activeNativeTurnId))return null;
+  const text=nativeReasoningPreview(latest.text);
+  return text?updateTurnReasoningStatus(text):null;
+}
+function updateNativeReasoningDelta(runtime){
+  const itemId=String(runtime.itemId||'');
+  const turnId=String(runtime.turnId||activeNativeTurnId||'');
+  const delta=String(runtime.delta||'');
+  if(!itemId||!turnId||!delta)return false;
+  if(nativeCancelPendingMatches(currentConversationId,turnId))return false;
+  if(activeNativeTurnId&&String(activeNativeTurnId)!==turnId)return false;
+  for(const value of nativeReasoningDeltas.values()){
+    if(value.turnId!==turnId){
+      nativeReasoningDeltas.clear();
+      break;
+    }
+  }
+  const key=nativeRuntimeLiveKey(itemId,turnId);
+  const previous=nativeReasoningDeltas.get(key);
+  nativeReasoningDeltas.set(key,{
+    threadId:String(runtime.threadId||currentConversationId||''),
+    turnId,
+    itemId,
+    text:(String(previous?.text||'')+delta).slice(-8192),
+    sequence:++nativeReasoningSequence,
+  });
+  if(!collectingTurnProcess||!turnProcessElapsedMatches(turnId))beginTurnProcessCollection(runtime.updatedAt,true,turnId);
+  else ensureTurnProcessElapsedRunning(runtime.updatedAt,Date.now(),turnId);
+  if(nativeReasoningFlushTimer===null)nativeReasoningFlushTimer=setTimeout(flushNativeReasoningDeltas,80);
+  return true;
+}
 function findSnapshotLiveForRuntimeDelta(turnId,delta){
   const cleanTurnId=String(turnId||'');
   const incoming=normalizeAssistantDedupeText(nativeLiveDisplayText(delta,{streaming:true}));

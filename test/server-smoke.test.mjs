@@ -648,6 +648,7 @@ test('native queue turns ignore unscoped idle status and stale completions', asy
   const notificationLoads = [];
   const notificationTurns = [];
   const notificationStarts = [];
+  const notificationRuntimeEvents = [];
   const appServerLoadedThreads = new Map();
   const notificationApi = new Function(
     'cleanNativeThreadId',
@@ -660,6 +661,7 @@ test('native queue turns ignore unscoped idle status and stale completions', asy
     'appServerClientForRecord',
     'appServerPendingKey',
     'nativeSessions',
+    'broadcastNativeRuntime',
     `${serverSource.slice(notificationStart, notificationEnd)}; return { handleAppServerNotification };`,
   )(
     (value) => String(value || '').trim(),
@@ -679,6 +681,7 @@ test('native queue turns ignore unscoped idle status and stale completions', asy
     (record) => record?.client || null,
     (clientKey, requestId) => `app-server:${clientKey}:${requestId}`,
     { scheduleRefresh() {} },
+    (event) => notificationRuntimeEvents.push(event),
   );
   notificationApi.handleAppServerNotification({
     method: 'thread/started',
@@ -698,6 +701,23 @@ test('native queue turns ignore unscoped idle status and stale completions', asy
   );
   assert.deepEqual(notificationTurns, [['thread-notified', 'turn-notified']]);
   assert.equal(notificationStarts.length, 1);
+  notificationApi.handleAppServerNotification({
+    method: 'item/reasoning/summaryTextDelta',
+    params: {
+      threadId: 'thread-notified',
+      turnId: 'turn-notified',
+      itemId: 'reasoning-notified',
+      delta: '检查现有实现',
+    },
+  });
+  assert.deepEqual(notificationRuntimeEvents.at(-1), {
+    type: 'reasoning-delta',
+    role: 'reasoning',
+    threadId: 'thread-notified',
+    turnId: 'turn-notified',
+    itemId: 'reasoning-notified',
+    delta: '检查现有实现',
+  });
 
   const activeNativeTurns = new Map([['thread-a', { turnId: 'turn-current', status: 'running' }]]);
   const updates = [];
@@ -6849,8 +6869,8 @@ updated_at = 1784422800000
     assert.match(page, /hydrating:true/);
     assert.match(page, /function turnProcessElapsedMatches\(turnId\)/);
     assert.match(page, /if\(terminalProcess&&!options\.hydrating&&turnProcessElapsedTurnId&&!turnProcessElapsedMatches\(options\.turnId\)\)return null/);
-    assert.match(page, /if\(isCompletedNativeRuntimeTurn\(runtime\.turnId\)&&\['delta','item-completed','connection-error','turn'\]\.includes\(runtime\.type\)\)return/);
-    assert.match(page, /\['delta','item-completed','connection-error','turn'\]\.includes\(runtime\.type\)\)return/);
+    assert.match(page, /if\(isCompletedNativeRuntimeTurn\(runtime\.turnId\)&&\['reasoning-delta','delta','item-completed','connection-error','turn'\]\.includes\(runtime\.type\)\)return/);
+    assert.match(page, /\['reasoning-delta','delta','item-completed','connection-error','turn'\]\.includes\(runtime\.type\)\)return/);
     assert.match(page, /freezeTurnProcessElapsed\(options\.at,options\.turnId\)/);
     assert.match(page, /freezeTurnProcessElapsed\(runtime\.updatedAt,runtimeTurnId\)/);
     assert.match(page, /freezeTurnProcessElapsed\(conversation\.updatedAt,completingTurnId\)/);
