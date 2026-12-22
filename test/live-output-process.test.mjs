@@ -391,6 +391,7 @@ test('runtime text deltas leave sidebar rebuilding to the coalesced session snap
   const { nativeRuntimeNeedsHistoryRefresh } = new Function(`${runtimeHistoryHelperSource}; return { nativeRuntimeNeedsHistoryRefresh };`)();
 
   assert.equal(nativeRuntimeNeedsHistoryRefresh('delta'), false);
+  assert.equal(nativeRuntimeNeedsHistoryRefresh('reasoning-delta'), false);
   assert.equal(nativeRuntimeNeedsHistoryRefresh('item-started'), false);
   assert.equal(nativeRuntimeNeedsHistoryRefresh('item-completed'), false);
   assert.equal(nativeRuntimeNeedsHistoryRefresh('turn'), true);
@@ -398,6 +399,75 @@ test('runtime text deltas leave sidebar rebuilding to the coalesced session snap
   assert.equal(nativeRuntimeNeedsHistoryRefresh('connection-error'), true);
   assert.match(runtimeHandlerSource, /\/\/ Text deltas[\s\S]*?if\(nativeRuntimeNeedsHistoryRefresh\(runtime\.type\)\)scheduleHistoryRefreshFromSession\(\);/);
   assert.doesNotMatch(runtimeHandlerSource, /try\{runtime=JSON\.parse\(event\.data\|\|'\{\}'\)\}catch\(e\)\{\}\s*refreshHistory\(\);/);
+});
+
+test('reasoning summary deltas stream into temporary status without becoming assistant text', () => {
+  const reasoningSource = sourceBetween('function nativeRuntimeLiveKey', 'function findSnapshotLiveForRuntimeDelta');
+  const runtimeHandlerSource = sourceBetween('function connectSessionEvents', 'function nativeMessageElementBySequence');
+  const timers = [];
+  const updates = [];
+  const processStarts = [];
+  let assistantMessages = 0;
+  const api = new Function('setTimeout', 'clearTimeout', 'processStarts', 'updates', `
+    let nativeReasoningDeltas = new Map();
+    let nativeReasoningFlushTimer = null;
+    let nativeReasoningSequence = 0;
+    let currentConversationId = 'thread-1';
+    let currentConversationSource = 'codex';
+    let activeNativeTurnId = 'turn-1';
+    let collectingTurnProcess = false;
+    let turnProcessElapsedTurnId = '';
+    function nativeCancelPendingMatches() { return false; }
+    function turnProcessElapsedMatches(turnId) {
+      return !turnId || !turnProcessElapsedTurnId || String(turnId) === turnProcessElapsedTurnId;
+    }
+    function beginTurnProcessCollection(startedAt, showElapsed, turnId) {
+      processStarts.push({ startedAt, showElapsed, turnId, callback: 'begin' });
+      collectingTurnProcess = true;
+      turnProcessElapsedTurnId = String(turnId || '');
+    }
+    function ensureTurnProcessElapsedRunning(startedAt, now, turnId) {
+      processStarts.push({ startedAt, now, turnId, callback: 'ensure' });
+    }
+    function updateTurnReasoningStatus(text) { updates.push(text); return { text }; }
+    ${reasoningSource}
+    return {
+      update: updateNativeReasoningDelta,
+      flush: flushNativeReasoningDeltas,
+      clear: clearNativeReasoningDeltas,
+      preview: nativeReasoningPreview,
+      state: () => ({ nativeReasoningDeltas, nativeReasoningFlushTimer, nativeReasoningSequence }),
+    };
+  `)(
+    (callback, delay) => {
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    (timer) => { if (timer) timer.cleared = true; },
+    processStarts,
+    updates,
+  );
+  assistantMessages += (reasoningSource.match(/addMsg\(/g) || []).length;
+
+  assert.equal(api.update({ threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', delta: '' }), false);
+  assert.equal(processStarts.length, 0);
+  assert.equal(api.update({ threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', delta: '先检查' }), true);
+  assert.equal(api.update({ threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', delta: '现有实现' }), true);
+  assert.equal(timers.length, 1, 'rapid summary deltas must share one flush timer');
+  assert.equal(timers[0].delay, 80);
+  assert.equal(api.state().nativeReasoningDeltas.get('runtime:turn-1:reasoning-1').text, '先检查现有实现');
+  timers[0].callback();
+  assert.deepEqual(updates, ['先检查现有实现']);
+  assert.equal(api.update({ threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-2', delta: '正在补测试' }), true);
+  timers[1].callback();
+  assert.equal(updates.at(-1), '正在补测试');
+  assert.match(api.preview('A'.repeat(170) + '最新结尾'), /^\.\.\..*最新结尾$/);
+  assert.equal(assistantMessages, 0, 'reasoning must not enter the assistant message path');
+  api.clear();
+  assert.equal(api.state().nativeReasoningDeltas.size, 0);
+  assert.equal(api.state().nativeReasoningFlushTimer, null);
+  assert.match(runtimeHandlerSource, /runtime\.type==='delta'\)\{\s*clearNativeReasoningDeltas\(\);\s*clearTurnReasoningStatus\(\);\s*updateNativeLiveDelta\(runtime\);/s);
 });
 
 test('native connection retries and terminal upstream errors render inside the conversation', () => {
